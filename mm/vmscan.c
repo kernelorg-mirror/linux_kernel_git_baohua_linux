@@ -3185,20 +3185,33 @@ static bool should_clear_pmd_young(void)
 		READ_ONCE((lruvec)->lrugen.min_seq[LRU_GEN_FILE]),	\
 	}
 
-/* Get the min/max evictable type based on swappiness */
-#define min_type(swappiness) (!(swappiness))
-#define max_type(swappiness) ((swappiness) < SWAPPINESS_ANON_ONLY)
+#define LRU_GEN_ANON_MASK	BIT(LRU_GEN_ANON)
+#define LRU_GEN_FILE_MASK	BIT(LRU_GEN_FILE)
 
-#define evictable_min_seq(min_seq, swappiness)				\
-	min((min_seq)[min_type(swappiness)], (min_seq)[max_type(swappiness)])
+static unsigned long evictable_types(int swappiness)
+{
+	if (!swappiness)
+		return LRU_GEN_FILE_MASK;
+	if (swappiness == SWAPPINESS_ANON_ONLY)
+		return LRU_GEN_ANON_MASK;
+
+	return LRU_GEN_ANON_MASK | LRU_GEN_FILE_MASK;
+}
+
+static unsigned long evictable_min_seq(const unsigned long min_seq[], unsigned long types)
+{
+	if (types == LRU_GEN_FILE_MASK)
+		return min_seq[LRU_GEN_FILE];
+	if (types == LRU_GEN_ANON_MASK)
+		return min_seq[LRU_GEN_ANON];
+
+	return min(min_seq[LRU_GEN_ANON], min_seq[LRU_GEN_FILE]);
+}
 
 #define for_each_gen_type_zone(gen, type, zone)				\
 	for ((gen) = 0; (gen) < MAX_NR_GENS; (gen)++)			\
 		for ((type) = 0; (type) < ANON_AND_FILE; (type)++)	\
 			for ((zone) = 0; (zone) < MAX_NR_ZONES; (zone)++)
-
-#define for_each_evictable_type(type, swappiness)			\
-	for ((type) = min_type(swappiness); (type) <= max_type(swappiness); (type)++)
 
 #define get_memcg_gen(seq)	((seq) % MEMCG_NR_GENS)
 #define get_memcg_bin(bin)	((bin) % MEMCG_NR_BINS)
@@ -4469,7 +4482,7 @@ static unsigned long lruvec_populated_min_seq(struct lruvec *lruvec, int type,
 	return max_seq;
 }
 
-static void try_to_inc_min_seq(struct lruvec *lruvec, int swappiness)
+static void try_to_inc_min_seq(struct lruvec *lruvec, unsigned long types)
 {
 	int type;
 	bool seq_inc_flag = false;
@@ -4481,7 +4494,7 @@ static void try_to_inc_min_seq(struct lruvec *lruvec, int swappiness)
 
 	/* Requires at least MIN_NR_GENS gens for basic functionality */
 	seq = lrugen->max_seq - MIN_NR_GENS;
-	for_each_evictable_type(type, swappiness) {
+	for_each_set_bit(type, &types, ANON_AND_FILE) {
 		min_seq[type] = lruvec_populated_min_seq(lruvec, type, MAX_NR_ZONES, seq + 1);
 		if (min_seq[type] > lrugen->min_seq[type])
 			seq_inc_flag = true;
@@ -4495,14 +4508,14 @@ static void try_to_inc_min_seq(struct lruvec *lruvec, int swappiness)
 		return;
 
 	/* see the comment on lru_gen_folio */
-	if (swappiness && swappiness <= MAX_SWAPPINESS) {
+	if (types == (LRU_GEN_ANON_MASK | LRU_GEN_FILE_MASK)) {
 		if (min_seq[LRU_GEN_ANON] > seq && min_seq[LRU_GEN_FILE] < seq)
 			min_seq[LRU_GEN_ANON] = seq;
 		else if (min_seq[LRU_GEN_FILE] > seq && min_seq[LRU_GEN_ANON] < seq)
 			min_seq[LRU_GEN_FILE] = seq;
 	}
 
-	for_each_evictable_type(type, swappiness) {
+	for_each_set_bit(type, &types, ANON_AND_FILE) {
 		if (min_seq[type] <= lrugen->min_seq[type])
 			continue;
 
@@ -4638,8 +4651,8 @@ static void set_initial_priority(struct pglist_data *pgdat, struct scan_control 
 }
 
 static void lruvec_evictable_size(struct lruvec *lruvec, struct scan_control *sc,
-				  int swappiness, unsigned long nr[],
-				  int max_zone)
+		unsigned long types, unsigned long nr[],
+		int max_zone)
 {
 	int type;
 	unsigned long seq;
@@ -4650,7 +4663,7 @@ static void lruvec_evictable_size(struct lruvec *lruvec, struct scan_control *sc
 	nr[LRU_GEN_ANON] = 0;
 	nr[LRU_GEN_FILE] = 0;
 
-	for_each_evictable_type(type, swappiness) {
+	for_each_set_bit(type, &types, ANON_AND_FILE) {
 		if (type == LRU_GEN_ANON && !can_reclaim_anon_pages(memcg, nid, sc))
 			continue;
 		/*
@@ -4667,9 +4680,9 @@ static bool lruvec_is_sizable(struct lruvec *lruvec, struct scan_control *sc,
 		int max_zone)
 {
 	unsigned long total, sizes[ANON_AND_FILE];
-	int swappiness = get_swappiness(lruvec, sc);
+	unsigned long types = evictable_types(get_swappiness(lruvec, sc));
 
-	lruvec_evictable_size(lruvec, sc, swappiness, sizes, max_zone);
+	lruvec_evictable_size(lruvec, sc, types, sizes, max_zone);
 	total = sizes[LRU_GEN_ANON] + sizes[LRU_GEN_FILE];
 
 	/* whether the size is big enough to be helpful */
@@ -4681,7 +4694,7 @@ static bool lruvec_is_reclaimable(struct lruvec *lruvec, struct scan_control *sc
 {
 	int gen;
 	unsigned long birth;
-	int swappiness = get_swappiness(lruvec, sc);
+	unsigned long types = evictable_types(get_swappiness(lruvec, sc));
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	DEFINE_MIN_SEQ(lruvec);
 
@@ -4692,7 +4705,7 @@ static bool lruvec_is_reclaimable(struct lruvec *lruvec, struct scan_control *sc
 	if (!lruvec_is_sizable(lruvec, sc, MAX_NR_ZONES))
 		return false;
 
-	gen = lru_gen_from_seq(evictable_min_seq(min_seq, swappiness));
+	gen = lru_gen_from_seq(evictable_min_seq(min_seq, types));
 	birth = READ_ONCE(lruvec->lrugen.timestamps[gen]);
 
 	return time_is_before_jiffies(birth + min_ttl);
@@ -5410,7 +5423,7 @@ static void lru_gen_balance_scan(struct lruvec *lruvec, struct scan_control *sc,
 }
 
 static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
-			struct scan_control *sc, int type, int swappiness)
+		struct scan_control *sc, int type, unsigned long types)
 {
 	LIST_HEAD(list);
 	LIST_HEAD(clean);
@@ -5430,7 +5443,7 @@ static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	lruvec_lock_irq(lruvec);
 
 	/* In case folio deletion left empty old gens, flush them */
-	try_to_inc_min_seq(lruvec, swappiness);
+	try_to_inc_min_seq(lruvec, types);
 
 	tier = get_tier_idx(lruvec, type);
 	scanned = scan_folios(nr_to_scan, lruvec, sc,
@@ -5442,7 +5455,7 @@ static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 
 	/* Scanning may have emptied the oldest gen, flush it */
 	if (scanned)
-		try_to_inc_min_seq(lruvec, swappiness);
+		try_to_inc_min_seq(lruvec, types);
 
 	lruvec_unlock_irq(lruvec);
 
@@ -5512,7 +5525,7 @@ retry:
 }
 
 static bool lru_gen_imbalanced(struct lruvec *lruvec, struct scan_control *sc,
-		int swappiness)
+		int swappiness, unsigned long types)
 {
 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
 	unsigned long youngest = 0, old = 0;
@@ -5528,11 +5541,11 @@ static bool lru_gen_imbalanced(struct lruvec *lruvec, struct scan_control *sc,
 	 * type better
 	 */
 	if (swappiness == MIN_SWAPPINESS + 1)
-		swappiness = MIN_SWAPPINESS;
+		types = LRU_GEN_FILE_MASK;
 	else if (swappiness == MAX_SWAPPINESS)
-		swappiness = MAX_SWAPPINESS + 1;
+		types = LRU_GEN_ANON_MASK;
 
-	for_each_evictable_type(type, swappiness) {
+	for_each_set_bit(type, &types, ANON_AND_FILE) {
 		unsigned long seq = min_seq[type], end = seq + MAX_NR_GENS;
 
 		/* Reparenting may leave folios in generations beyond max_seq */
@@ -5552,12 +5565,12 @@ static bool lru_gen_imbalanced(struct lruvec *lruvec, struct scan_control *sc,
 }
 
 static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
-			     struct scan_control *sc, int swappiness)
+		struct scan_control *sc, int swappiness, unsigned long types)
 {
 	DEFINE_MIN_SEQ(lruvec);
 
 	/* have to run aging, since eviction is not possible anymore */
-	if (evictable_min_seq(min_seq, swappiness) + MIN_NR_GENS > max_seq)
+	if (evictable_min_seq(min_seq, types) + MIN_NR_GENS > max_seq)
 		return true;
 
 	/* try to avoid aging, do gentle reclaim at the default priority */
@@ -5565,20 +5578,20 @@ static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
 		return false;
 
 	/* better to run aging even though eviction is still possible */
-	if (evictable_min_seq(min_seq, swappiness) + MIN_NR_GENS == max_seq)
+	if (evictable_min_seq(min_seq, types) + MIN_NR_GENS == max_seq)
 		return true;
 
 	/* run aging when folios outside the youngest gen are rare */
-	return lru_gen_imbalanced(lruvec, sc, swappiness);
+	return lru_gen_imbalanced(lruvec, sc, swappiness, types);
 }
 
 static void lru_gen_prepare_scan(struct lruvec *lruvec, struct scan_control *sc,
-		struct mem_cgroup *memcg, int swappiness,
+		struct mem_cgroup *memcg, int swappiness, unsigned long types,
 		unsigned long nr_to_scan[])
 {
 	unsigned long total;
 
-	lruvec_evictable_size(lruvec, sc, swappiness, nr_to_scan, sc->reclaim_idx + 1);
+	lruvec_evictable_size(lruvec, sc, types, nr_to_scan, sc->reclaim_idx + 1);
 	total = nr_to_scan[LRU_GEN_ANON] + nr_to_scan[LRU_GEN_FILE];
 
 	total = apply_proportional_protection(memcg, sc, total);
@@ -5613,8 +5626,8 @@ static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc)
 }
 
 static long evict_folio_lists(unsigned long nr_to_scan[], struct lruvec *lruvec,
-			     struct scan_control *sc, int swappiness,
-			     unsigned long max_batch, bool *drained)
+		struct scan_control *sc, unsigned long types,
+		unsigned long max_batch, bool *drained)
 {
 	int type;
 	unsigned long batch, scanned, total_scanned = 0;
@@ -5628,7 +5641,7 @@ static long evict_folio_lists(unsigned long nr_to_scan[], struct lruvec *lruvec,
 			continue;
 
 		batch = min(nr_to_scan[type], max_batch);
-		scanned = evict_folios(batch, lruvec, sc, type, swappiness);
+		scanned = evict_folios(batch, lruvec, sc, type, types);
 
 		if (drained && !scanned)
 			*drained = true;
@@ -5649,6 +5662,7 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	unsigned long nr[ANON_AND_FILE];
 	bool need_rotate = false, should_age = false, retried = false;
 	int swappiness = get_swappiness(lruvec, sc);
+	unsigned long types = evictable_types(swappiness);
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	bool extreme_swappiness = swappiness <= MIN_SWAPPINESS + 1 ||
 				  swappiness >= MAX_SWAPPINESS;
@@ -5670,7 +5684,7 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 			return false;
 	}
 
-	lru_gen_prepare_scan(lruvec, sc, memcg, swappiness, nr);
+	lru_gen_prepare_scan(lruvec, sc, memcg, swappiness, types, nr);
 
 	while (nr[LRU_GEN_ANON] > 0 || nr[LRU_GEN_FILE] > 0) {
 		bool drained = false, do_drained_age;
@@ -5683,7 +5697,7 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 			break;
 		}
 
-		scanned = evict_folio_lists(nr, lruvec, sc, swappiness, MIN_LRU_BATCH, &drained);
+		scanned = evict_folio_lists(nr, lruvec, sc, types, MIN_LRU_BATCH, &drained);
 
 		if (should_abort_scan(lruvec, sc))
 			break;
@@ -5702,7 +5716,7 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		new_seq = READ_ONCE(lruvec->lrugen.max_seq);
 		do_drained_age = drained && allow_drained_age && max_seq == new_seq;
 		allow_drained_age &= !do_drained_age;
-		if (do_drained_age || should_run_aging(lruvec, new_seq, sc, swappiness)) {
+		if (do_drained_age || should_run_aging(lruvec, new_seq, sc, swappiness, types)) {
 			trace_mm_mglru_aging(lruvec, sc, swappiness);
 			if (try_to_inc_max_seq(lruvec, new_seq, swappiness, false))
 				need_rotate = true;
@@ -6292,7 +6306,7 @@ static int lru_gen_seq_show(struct seq_file *m, void *v)
 	seq_printf(m, " node %5d\n", nid);
 
 	if (!full)
-		seq = evictable_min_seq(min_seq, MAX_SWAPPINESS / 2);
+		seq = min(min_seq[LRU_GEN_ANON], min_seq[LRU_GEN_FILE]);
 	else if (max_seq >= MAX_NR_GENS)
 		seq = max_seq - MAX_NR_GENS + 1;
 	else
@@ -6346,6 +6360,7 @@ static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_co
 			int swappiness, unsigned long nr_to_reclaim)
 {
 	DEFINE_MAX_SEQ(lruvec);
+	unsigned long types = evictable_types(swappiness);
 	unsigned long nr_to_scan[ANON_AND_FILE];
 
 	if (seq + MIN_NR_GENS > max_seq)
@@ -6356,17 +6371,17 @@ static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_co
 	while (!signal_pending(current)) {
 		DEFINE_MIN_SEQ(lruvec);
 
-		if (seq < evictable_min_seq(min_seq, swappiness))
+		if (seq < evictable_min_seq(min_seq, types))
 			return 0;
 
 		if (sc->nr_reclaimed >= nr_to_reclaim)
 			return 0;
 
-		lruvec_evictable_size(lruvec, sc, swappiness, nr_to_scan, sc->reclaim_idx + 1);
+		lruvec_evictable_size(lruvec, sc, types, nr_to_scan, sc->reclaim_idx + 1);
 		lru_gen_balance_scan(lruvec, sc, swappiness,
 				     nr_to_reclaim - sc->nr_reclaimed, nr_to_scan);
 
-		if (!evict_folio_lists(nr_to_scan, lruvec, sc, swappiness, MAX_LRU_BATCH, NULL))
+		if (!evict_folio_lists(nr_to_scan, lruvec, sc, types, MAX_LRU_BATCH, NULL))
 			return 0;
 
 		cond_resched();
