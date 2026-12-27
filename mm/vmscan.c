@@ -3210,12 +3210,14 @@ static unsigned long evictable_types(struct lruvec *lruvec, struct scan_control 
 
 	/* Anon-only reclaim can use the last few swap slots. */
 	if (swappiness == SWAPPINESS_ANON_ONLY)
-		return LRU_GEN_ANON_MASK;
+		return can_reclaim_anon_pages(memcg, nid, sc) ? LRU_GEN_ANON_MASK : 0;
 
 	if (!swappiness || !sc->may_swap)
 		return LRU_GEN_FILE_MASK;
 	if (mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH &&
 	    !can_demote(nid, sc, memcg))
+		return LRU_GEN_FILE_MASK;
+	if (!can_reclaim_anon_pages(memcg, nid, sc))
 		return LRU_GEN_FILE_MASK;
 
 	return LRU_GEN_ANON_MASK | LRU_GEN_FILE_MASK;
@@ -4649,22 +4651,17 @@ static void set_initial_priority(struct pglist_data *pgdat, struct scan_control 
 	sc->priority = clamp(priority, DEF_PRIORITY / 2, DEF_PRIORITY);
 }
 
-static void lruvec_evictable_size(struct lruvec *lruvec, struct scan_control *sc,
-		unsigned long types, unsigned long nr[],
-		int max_zone)
+static void lruvec_evictable_size(struct lruvec *lruvec, unsigned long types,
+		unsigned long nr[], int max_zone)
 {
 	int type;
 	unsigned long seq;
 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
-	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
-	int nid = lruvec_pgdat(lruvec)->node_id;
 
 	nr[LRU_GEN_ANON] = 0;
 	nr[LRU_GEN_FILE] = 0;
 
 	for_each_set_bit(type, &types, ANON_AND_FILE) {
-		if (type == LRU_GEN_ANON && !can_reclaim_anon_pages(memcg, nid, sc))
-			continue;
 		/*
 		 * Reparenting can leave folios accounted for in
 		 * generations outside [min_seq, max_seq]. Count
@@ -4680,7 +4677,7 @@ static bool lruvec_is_sizable(struct lruvec *lruvec, struct scan_control *sc,
 {
 	unsigned long sizes[ANON_AND_FILE];
 
-	lruvec_evictable_size(lruvec, sc, types, sizes, max_zone);
+	lruvec_evictable_size(lruvec, types, sizes, max_zone);
 	return (sizes[LRU_GEN_ANON] + sizes[LRU_GEN_FILE]) >> sc->priority;
 }
 
@@ -5571,7 +5568,7 @@ static void lru_gen_prepare_scan(struct lruvec *lruvec, struct scan_control *sc,
 {
 	unsigned long total;
 
-	lruvec_evictable_size(lruvec, sc, types, nr_to_scan, sc->reclaim_idx + 1);
+	lruvec_evictable_size(lruvec, types, nr_to_scan, sc->reclaim_idx + 1);
 	total = nr_to_scan[LRU_GEN_ANON] + nr_to_scan[LRU_GEN_FILE];
 
 	total = apply_proportional_protection(memcg, sc, total);
@@ -5651,18 +5648,9 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	bool allow_drained_age = sc->priority < DEF_PRIORITY &&
 		(!extreme_swappiness || sc->priority <= AGING_PRIORITY);
 
-	/*
-	 * Proactive reclaim initiated by userspace for anonymous memory only.
-	 * SWAPPINESS_ANON_ONLY is set only on the proactive reclaim path, so
-	 * warn if it shows up elsewhere. When anon cannot be reclaimed (e.g.
-	 * no swap), return 0 to skip the scan entirely, avoiding useless scan
-	 * work when there is nothing eligible to reclaim.
-	 */
-	if (swappiness == SWAPPINESS_ANON_ONLY) {
-		WARN_ON_ONCE(!sc->proactive);
-		if (!can_reclaim_anon_pages(memcg, lruvec_pgdat(lruvec)->node_id, sc))
-			return false;
-	}
+	WARN_ON_ONCE(swappiness == SWAPPINESS_ANON_ONLY && !sc->proactive);
+	if (!types)
+		return false;
 
 	lru_gen_prepare_scan(lruvec, sc, memcg, swappiness, types, nr);
 
@@ -6355,13 +6343,13 @@ static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_co
 		unsigned long types = evictable_types(lruvec, sc, swappiness);
 		DEFINE_MIN_SEQ(lruvec);
 
-		if (seq < evictable_min_seq(min_seq, types))
+		if (!types || seq < evictable_min_seq(min_seq, types))
 			return 0;
 
 		if (sc->nr_reclaimed >= nr_to_reclaim)
 			return 0;
 
-		lruvec_evictable_size(lruvec, sc, types, nr_to_scan, sc->reclaim_idx + 1);
+		lruvec_evictable_size(lruvec, types, nr_to_scan, sc->reclaim_idx + 1);
 		lru_gen_balance_scan(lruvec, sc, swappiness,
 				     nr_to_reclaim - sc->nr_reclaimed, nr_to_scan);
 
