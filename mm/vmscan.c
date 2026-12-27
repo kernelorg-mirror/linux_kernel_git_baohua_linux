@@ -4672,24 +4672,19 @@ static void lruvec_evictable_size(struct lruvec *lruvec, struct scan_control *sc
 }
 
 static bool lruvec_is_sizable(struct lruvec *lruvec, struct scan_control *sc,
-		int max_zone)
+		unsigned long types, int max_zone)
 {
-	unsigned long total, sizes[ANON_AND_FILE];
-	unsigned long types = evictable_types(get_swappiness(lruvec, sc));
+	unsigned long sizes[ANON_AND_FILE];
 
 	lruvec_evictable_size(lruvec, sc, types, sizes, max_zone);
-	total = sizes[LRU_GEN_ANON] + sizes[LRU_GEN_FILE];
-
-	/* whether the size is big enough to be helpful */
-	return total >> sc->priority;
+	return (sizes[LRU_GEN_ANON] + sizes[LRU_GEN_FILE]) >> sc->priority;
 }
 
 static bool lruvec_is_reclaimable(struct lruvec *lruvec, struct scan_control *sc,
 				  unsigned long min_ttl)
 {
 	int gen;
-	unsigned long birth;
-	unsigned long types = evictable_types(get_swappiness(lruvec, sc));
+	unsigned long birth, types;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	DEFINE_MIN_SEQ(lruvec);
 
@@ -4697,7 +4692,8 @@ static bool lruvec_is_reclaimable(struct lruvec *lruvec, struct scan_control *sc
 		return false;
 
 	/* counting all zones to avoid premature OOM */
-	if (!lruvec_is_sizable(lruvec, sc, MAX_NR_ZONES))
+	types = evictable_types(get_swappiness(lruvec, sc));
+	if (!lruvec_is_sizable(lruvec, sc, types, MAX_NR_ZONES))
 		return false;
 
 	gen = lru_gen_from_seq(evictable_min_seq(min_seq, types));
@@ -5344,12 +5340,6 @@ static void lru_gen_balance_scan(struct lruvec *lruvec, struct scan_control *sc,
 	u64 anon_weight, file_weight;
 	int size_bias;
 
-	if (swappiness <= MIN_SWAPPINESS)
-		nr[LRU_GEN_ANON] = 0;
-
-	if (swappiness == SWAPPINESS_ANON_ONLY)
-		nr[LRU_GEN_FILE] = 0;
-
 	if (!nr[LRU_GEN_ANON] || !nr[LRU_GEN_FILE]) {
 		nr[LRU_GEN_ANON] = min_t(u64, total_scan, nr[LRU_GEN_ANON]);
 		nr[LRU_GEN_FILE] = min_t(u64, total_scan, nr[LRU_GEN_FILE]);
@@ -5736,6 +5726,7 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 	bool need_rotate;
 	unsigned long scanned = sc->nr_scanned;
 	unsigned long reclaimed = sc->nr_reclaimed;
+	unsigned long types;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 
@@ -5770,7 +5761,8 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 	if (need_rotate)
 		return MEMCG_LRU_YOUNG;
 
-	if (lruvec_is_sizable(lruvec, sc, sc->reclaim_idx + 1))
+	types = evictable_types(get_swappiness(lruvec, sc));
+	if (lruvec_is_sizable(lruvec, sc, types, sc->reclaim_idx + 1))
 		return 0;
 
 	/* one retry if too small */
