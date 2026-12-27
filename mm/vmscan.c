@@ -3188,12 +3188,35 @@ static bool should_clear_pmd_young(void)
 #define LRU_GEN_ANON_MASK	BIT(LRU_GEN_ANON)
 #define LRU_GEN_FILE_MASK	BIT(LRU_GEN_FILE)
 
-static unsigned long evictable_types(int swappiness)
+/* Keep aging anon when swap or a memcg swap quota is temporarily full. */
+static unsigned long aging_types(struct lruvec *lruvec, struct scan_control *sc,
+		int swappiness)
 {
-	if (!swappiness)
-		return LRU_GEN_FILE_MASK;
+	unsigned long types = 0;
+
+	if (swappiness && can_age_anon_pages(lruvec, sc))
+		types |= LRU_GEN_ANON_MASK;
+	if (swappiness != SWAPPINESS_ANON_ONLY)
+		types |= LRU_GEN_FILE_MASK;
+
+	return types;
+}
+
+static unsigned long evictable_types(struct lruvec *lruvec, struct scan_control *sc,
+		int swappiness)
+{
+	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+	int nid = lruvec_pgdat(lruvec)->node_id;
+
+	/* Anon-only reclaim can use the last few swap slots. */
 	if (swappiness == SWAPPINESS_ANON_ONLY)
 		return LRU_GEN_ANON_MASK;
+
+	if (!swappiness || !sc->may_swap)
+		return LRU_GEN_FILE_MASK;
+	if (mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH &&
+	    !can_demote(nid, sc, memcg))
+		return LRU_GEN_FILE_MASK;
 
 	return LRU_GEN_ANON_MASK | LRU_GEN_FILE_MASK;
 }
@@ -3217,25 +3240,6 @@ static unsigned long evictable_min_seq(const unsigned long min_seq[], unsigned l
 #define get_memcg_bin(bin)	((bin) % MEMCG_NR_BINS)
 
 #define AGING_PRIORITY	(DEF_PRIORITY / 2)
-
-static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
-{
-	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
-	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
-	int swappiness = sc_swappiness(sc, memcg);
-
-	if (swappiness == SWAPPINESS_ANON_ONLY)
-		return swappiness;
-
-	if (!sc->may_swap)
-		return 0;
-
-	if (!can_demote(pgdat->node_id, sc, memcg) &&
-	    mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH)
-		return 0;
-
-	return swappiness;
-}
 
 static int get_nr_gens(struct lruvec *lruvec, int type)
 {
@@ -4399,7 +4403,7 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, unsigned long types)
 		goto done;
 
 	VM_WARN_ON_ONCE(get_nr_gens(lruvec, type) != MAX_NR_GENS);
-	/* Preserve cold/hot order for the types being aged. */
+	/* Preserve cold/hot order even if eviction is temporarily blocked. */
 	for (zone = 0; zone < MAX_NR_ZONES; zone++) {
 		struct list_head *target_list = &lrugen->folios[target_gen][type][zone];
 		struct list_head *head = &lrugen->folios[old_gen][type][zone];
@@ -4692,7 +4696,7 @@ static bool lruvec_is_reclaimable(struct lruvec *lruvec, struct scan_control *sc
 		return false;
 
 	/* counting all zones to avoid premature OOM */
-	types = evictable_types(get_swappiness(lruvec, sc));
+	types = evictable_types(lruvec, sc, sc_swappiness(sc, memcg));
 	if (!lruvec_is_sizable(lruvec, sc, types, MAX_NR_ZONES))
 		return false;
 
@@ -5521,14 +5525,13 @@ static bool lru_gen_imbalanced(struct lruvec *lruvec, struct scan_control *sc,
 	if (sc->priority > AGING_PRIORITY)
 		return false;
 
-	/*
-	 * Round up or down corner swappiness, to balance the heavy biased
-	 * type better
-	 */
-	if (swappiness == MIN_SWAPPINESS + 1)
-		types = LRU_GEN_FILE_MASK;
-	else if (swappiness == MAX_SWAPPINESS)
-		types = LRU_GEN_ANON_MASK;
+	/* Only favor the preferred type if both types are evictable. */
+	if (types == (LRU_GEN_ANON_MASK | LRU_GEN_FILE_MASK)) {
+		if (swappiness == MIN_SWAPPINESS + 1)
+			types = LRU_GEN_FILE_MASK;
+		else if (swappiness == MAX_SWAPPINESS)
+			types = LRU_GEN_ANON_MASK;
+	}
 
 	for_each_set_bit(type, &types, ANON_AND_FILE) {
 		unsigned long seq = min_seq[type], end = seq + MAX_NR_GENS;
@@ -5638,9 +5641,9 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	unsigned long nr[ANON_AND_FILE];
 	bool need_rotate = false, should_age = false, retried = false;
-	int swappiness = get_swappiness(lruvec, sc);
-	unsigned long types = evictable_types(swappiness);
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+	int swappiness = sc_swappiness(sc, memcg);
+	unsigned long types = evictable_types(lruvec, sc, swappiness);
 	bool extreme_swappiness = swappiness <= MIN_SWAPPINESS + 1 ||
 				  swappiness >= MAX_SWAPPINESS;
 
@@ -5694,8 +5697,10 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		do_drained_age = drained && allow_drained_age && max_seq == new_seq;
 		allow_drained_age &= !do_drained_age;
 		if (do_drained_age || should_run_aging(lruvec, new_seq, sc, swappiness, types)) {
+			unsigned long age = aging_types(lruvec, sc, swappiness);
+
 			trace_mm_mglru_aging(lruvec, sc, swappiness);
-			if (try_to_inc_max_seq(lruvec, new_seq, types, false))
+			if (age && try_to_inc_max_seq(lruvec, new_seq, age, false))
 				need_rotate = true;
 			should_age = true;
 		}
@@ -5753,7 +5758,7 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 	if (need_rotate)
 		return MEMCG_LRU_YOUNG;
 
-	types = evictable_types(get_swappiness(lruvec, sc));
+	types = evictable_types(lruvec, sc, sc_swappiness(sc, memcg));
 	if (lruvec_is_sizable(lruvec, sc, types, sc->reclaim_idx + 1))
 		return 0;
 
@@ -6339,7 +6344,6 @@ static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_co
 			int swappiness, unsigned long nr_to_reclaim)
 {
 	DEFINE_MAX_SEQ(lruvec);
-	unsigned long types = evictable_types(swappiness);
 	unsigned long nr_to_scan[ANON_AND_FILE];
 
 	if (seq + MIN_NR_GENS > max_seq)
@@ -6348,6 +6352,7 @@ static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_co
 	sc->nr_reclaimed = 0;
 
 	while (!signal_pending(current)) {
+		unsigned long types = evictable_types(lruvec, sc, swappiness);
 		DEFINE_MIN_SEQ(lruvec);
 
 		if (seq < evictable_min_seq(min_seq, types))
@@ -6372,6 +6377,7 @@ static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_co
 static int run_cmd(char cmd, u64 memcg_id, int nid, unsigned long seq,
 		   struct scan_control *sc, int swappiness, unsigned long opt)
 {
+	bool explicit_swappiness = swappiness >= MIN_SWAPPINESS;
 	struct lruvec *lruvec;
 	int err = -EINVAL;
 	struct mem_cgroup *memcg = NULL;
@@ -6391,15 +6397,21 @@ static int run_cmd(char cmd, u64 memcg_id, int nid, unsigned long seq,
 	sc->target_mem_cgroup = memcg;
 	lruvec = mem_cgroup_lruvec(memcg, NODE_DATA(nid));
 
-	if (swappiness < MIN_SWAPPINESS)
-		swappiness = get_swappiness(lruvec, sc);
+	if (!explicit_swappiness)
+		swappiness = sc_swappiness(sc, memcg);
 	else if (swappiness > SWAPPINESS_ANON_ONLY)
 		goto done;
 
 	switch (cmd) {
-	case '+':
-		err = run_aging(lruvec, seq, evictable_types(swappiness), opt);
+	case '+': {
+		unsigned long types = aging_types(lruvec, sc, swappiness);
+
+		/* Honor explicit anon sampling even without swap or demotion. */
+		if (explicit_swappiness && swappiness)
+			types |= LRU_GEN_ANON_MASK;
+		err = run_aging(lruvec, seq, types, opt);
 		break;
+	}
 	case '-':
 		err = run_eviction(lruvec, seq, sc, swappiness, opt);
 		break;
