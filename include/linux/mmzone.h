@@ -669,7 +669,7 @@ struct lru_gen_mm_walk {
 	int mm_stats[NR_MM_STATS];
 	/* total batched items */
 	int batched;
-	int swappiness;
+	unsigned int aging_types;
 	bool force_scan;
 };
 

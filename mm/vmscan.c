@@ -3863,7 +3863,7 @@ static int should_skip_vma(unsigned long start, unsigned long end, struct mm_wal
 		return true;
 
 	if (vma_is_anonymous(vma))
-		return !walk->swappiness;
+		return !(walk->aging_types & LRU_GEN_ANON_MASK);
 
 	if (WARN_ON_ONCE(!vma->vm_file || !vma->vm_file->f_mapping))
 		return true;
@@ -3873,9 +3873,9 @@ static int should_skip_vma(unsigned long start, unsigned long end, struct mm_wal
 		return true;
 
 	if (shmem_mapping(mapping))
-		return !walk->swappiness;
+		return !(walk->aging_types & LRU_GEN_ANON_MASK);
 
-	if (walk->swappiness > MAX_SWAPPINESS)
+	if (!(walk->aging_types & LRU_GEN_FILE_MASK))
 		return true;
 
 	/* to exclude special mappings like dax, etc. */
@@ -4386,7 +4386,7 @@ static inline void flush_lru_batch(struct list_head *head, struct list_head **ba
 	*batch_end = NULL;
 }
 
-static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
+static bool inc_min_seq(struct lruvec *lruvec, int type, unsigned long types)
 {
 	int zone;
 	int remaining = MIN_LRU_BATCH;
@@ -4395,16 +4395,11 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
 	int new_gen, old_gen = lru_gen_from_seq(lrugen->min_seq[type]);
 	int target_gen = (old_gen + 1) % MAX_NR_GENS;
 
-	/* For file type, skip the check if swappiness is anon only */
-	if (type && (swappiness == SWAPPINESS_ANON_ONLY))
-		goto done;
-
-	/* For anon type, skip the check if swappiness is zero (file only) */
-	if (!type && !swappiness)
+	if (!(types & BIT(type)))
 		goto done;
 
 	VM_WARN_ON_ONCE(get_nr_gens(lruvec, type) != MAX_NR_GENS);
-	/* prevent cold/hot inversion if the type is evictable */
+	/* Preserve cold/hot order for the types being aged. */
 	for (zone = 0; zone < MAX_NR_ZONES; zone++) {
 		struct list_head *target_list = &lrugen->folios[target_gen][type][zone];
 		struct list_head *head = &lrugen->folios[old_gen][type][zone];
@@ -4524,7 +4519,7 @@ static void try_to_inc_min_seq(struct lruvec *lruvec, unsigned long types)
 	}
 }
 
-static bool inc_max_seq(struct lruvec *lruvec, unsigned long seq, int swappiness)
+static bool inc_max_seq(struct lruvec *lruvec, unsigned long seq, unsigned long types)
 {
 	bool success;
 	int type, next;
@@ -4545,7 +4540,7 @@ restart:
 		if (get_nr_gens(lruvec, type) != MAX_NR_GENS)
 			continue;
 
-		if (inc_min_seq(lruvec, type, swappiness))
+		if (inc_min_seq(lruvec, type, types))
 			continue;
 
 		lruvec_unlock_irq(lruvec);
@@ -4567,7 +4562,7 @@ unlock:
 }
 
 static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long seq,
-			       int swappiness, bool force_scan)
+		unsigned long types, bool force_scan)
 {
 	bool success;
 	struct lru_gen_mm_walk *walk;
@@ -4578,7 +4573,7 @@ static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long seq,
 	VM_WARN_ON_ONCE(seq > READ_ONCE(lrugen->max_seq));
 
 	if (!mm_state)
-		return inc_max_seq(lruvec, seq, swappiness);
+		return inc_max_seq(lruvec, seq, types);
 
 	/* see the comment in iterate_mm_list() */
 	if (seq <= READ_ONCE(mm_state->seq))
@@ -4603,7 +4598,7 @@ static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long seq,
 
 	walk->lruvec = lruvec;
 	walk->seq = seq;
-	walk->swappiness = swappiness;
+	walk->aging_types = types;
 	walk->force_scan = force_scan;
 
 	do {
@@ -4613,7 +4608,7 @@ static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long seq,
 	} while (mm);
 done:
 	if (success) {
-		success = inc_max_seq(lruvec, seq, swappiness);
+		success = inc_max_seq(lruvec, seq, types);
 		WARN_ON_ONCE(!success);
 	}
 
@@ -5718,7 +5713,7 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		allow_drained_age &= !do_drained_age;
 		if (do_drained_age || should_run_aging(lruvec, new_seq, sc, swappiness, types)) {
 			trace_mm_mglru_aging(lruvec, sc, swappiness);
-			if (try_to_inc_max_seq(lruvec, new_seq, swappiness, false))
+			if (try_to_inc_max_seq(lruvec, new_seq, types, false))
 				need_rotate = true;
 			should_age = true;
 		}
@@ -6343,7 +6338,7 @@ static const struct seq_operations lru_gen_seq_ops = {
 };
 
 static int run_aging(struct lruvec *lruvec, unsigned long seq,
-		     int swappiness, bool force_scan)
+		unsigned long types, bool force_scan)
 {
 	DEFINE_MAX_SEQ(lruvec);
 
@@ -6353,7 +6348,7 @@ static int run_aging(struct lruvec *lruvec, unsigned long seq,
 	if (seq > max_seq)
 		return -EINVAL;
 
-	return try_to_inc_max_seq(lruvec, max_seq, swappiness, force_scan) ? 0 : -EEXIST;
+	return try_to_inc_max_seq(lruvec, max_seq, types, force_scan) ? 0 : -EEXIST;
 }
 
 static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_control *sc,
@@ -6419,7 +6414,7 @@ static int run_cmd(char cmd, u64 memcg_id, int nid, unsigned long seq,
 
 	switch (cmd) {
 	case '+':
-		err = run_aging(lruvec, seq, swappiness, opt);
+		err = run_aging(lruvec, seq, evictable_types(swappiness), opt);
 		break;
 	case '-':
 		err = run_eviction(lruvec, seq, sc, swappiness, opt);
