@@ -5553,21 +5553,13 @@ static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
 		struct scan_control *sc, int swappiness, unsigned long types)
 {
 	DEFINE_MIN_SEQ(lruvec);
+	unsigned long seq = evictable_min_seq(min_seq, types) + MIN_NR_GENS;
 
-	/* have to run aging, since eviction is not possible anymore */
-	if (evictable_min_seq(min_seq, types) + MIN_NR_GENS > max_seq)
-		return true;
-
-	/* try to avoid aging, do gentle reclaim at the default priority */
+	/* At default priority, protect the youngest MIN_NR_GENS generations. */
 	if (sc->priority == DEF_PRIORITY)
-		return false;
+		return seq > max_seq;
 
-	/* better to run aging even though eviction is still possible */
-	if (evictable_min_seq(min_seq, types) + MIN_NR_GENS == max_seq)
-		return true;
-
-	/* run aging when folios outside the youngest gen are rare */
-	return lru_gen_imbalanced(lruvec, sc, swappiness, types);
+	return seq >= max_seq || lru_gen_imbalanced(lruvec, sc, swappiness, types);
 }
 
 static void lru_gen_prepare_scan(struct lruvec *lruvec, struct scan_control *sc,
