@@ -65,6 +65,12 @@ enum page_walk_lock {
  *                      usable for hugetlb ranges.
  * @walk_lock:          locking requirement during the page walk (see
  *                      enum page_walk_lock).
+ * @vma_continue:       if set, the walk may continue across adjacent VMAs
+ *                      within upper page table levels instead of returning
+ *                      to the top level for every VMA. This avoids
+ *                      re-descending the page table hierarchy for workloads
+ *                      with many small VMAs. Only supported with
+ *                      PGWALK_RDLOCK.
  *
  * p?d_entry callbacks are called even if those levels are folded on a
  * particular architecture/configuration.
@@ -93,6 +99,7 @@ struct mm_walk_ops {
 	int (*install_pte)(unsigned long addr, unsigned long next,
 			   pte_t *ptep, struct mm_walk *walk);
 	enum page_walk_lock walk_lock;
+	bool vma_continue;
 };
 
 /*
@@ -117,6 +124,8 @@ enum page_walk_action {
  * @action:	next action to perform (see enum page_walk_action)
  * @no_vma:	walk ignoring vmas (vma will always be NULL)
  * @private:	private data for callbacks' usage
+ * @walk_end:	upper bound of the overall walk (VMA continuation only)
+ * @next_addr:	internal resume cursor for VMA continuation
  *
  * (see the comment on walk_page_range() for more details)
  */
@@ -128,6 +137,8 @@ struct mm_walk {
 	enum page_walk_action action;
 	bool no_vma;
 	void *private;
+	unsigned long walk_end;
+	unsigned long next_addr;
 };
 
 int walk_page_range(struct mm_struct *mm, unsigned long start,

@@ -93,12 +93,18 @@ static int walk_pte_range(pmd_t *pmd, unsigned long addr, unsigned long end,
 	return err;
 }
 
+static int walk_next_vma(struct mm_walk *walk, unsigned long *addrp,
+			 unsigned long *endp, unsigned long limit);
+
 static int walk_pmd_range(pud_t *pud, unsigned long addr, unsigned long end,
 			  struct mm_walk *walk)
 {
 	pud_t pudval = pudp_get(pud);
 	pmd_t *pmd;
 	unsigned long next;
+	unsigned long orig_end = end;
+	unsigned long pud_end = walk->walk_end ?
+				pud_addr_end(addr, walk->walk_end) : end;
 	const struct mm_walk_ops *ops = walk->ops;
 	bool has_handler = ops->pte_entry;
 	bool has_install = ops->install_pte;
@@ -135,8 +141,11 @@ again:
 				err = ops->pte_hole(addr, next, depth, walk);
 			if (err)
 				break;
-			if (!has_install)
-				continue;
+			if (!has_install) {
+				if (walk->walk_end)
+					next = pmd_addr_end(addr, pud_end);
+				goto next_pmd;
+			}
 		}
 
 		/*
@@ -150,24 +159,31 @@ again:
 
 		if (walk->action == ACTION_AGAIN)
 			goto again;
-		if (walk->action == ACTION_CONTINUE)
-			continue;
+		if (walk->next_addr)
+			break;
+		if (walk->action == ACTION_CONTINUE) {
+			if (walk->walk_end) {
+				end = min(pud_end, walk->vma->vm_end);
+				next = pmd_addr_end(addr, pud_end);
+			}
+			goto next_pmd;
+		}
 
 		if (!has_handler) { /* No handlers for lower page tables. */
 			if (!has_install)
-				continue; /* Nothing to do. */
+				goto next_pmd; /* Nothing to do. */
 			/*
 			 * We are ONLY installing, so avoid unnecessarily
 			 * splitting a present huge page.
 			 */
 			if (pmd_present(*pmd) && pmd_trans_huge(*pmd))
-				continue;
+				goto next_pmd;
 		}
 
 		if (walk->vma)
 			split_huge_pmd(walk->vma, pmd, addr);
 		else if (pmd_leaf(*pmd) || !pmd_present(*pmd))
-			continue; /* Nothing to do. */
+			goto next_pmd; /* Nothing to do. */
 
 		err = walk_pte_range(pmd, addr, next, walk);
 		if (err)
@@ -175,7 +191,21 @@ again:
 
 		if (walk->action == ACTION_AGAIN)
 			goto again;
-
+next_pmd:
+		if (walk->walk_end && next >= end) {
+			if (next == pud_end && orig_end == pud_end)
+				break;
+			err = walk_next_vma(walk, &next, &end, pud_end);
+			if (err > 0) {
+				err = 0;
+				addr = next;
+				pmd = pmd_offset(pud, addr);
+				goto again;
+			}
+			if (!err)
+				walk->next_addr = next;
+			break;
+		}
 	} while (pmd++, addr = next, addr != end);
 
 	return err;
@@ -204,8 +234,13 @@ static int walk_pud_range(p4d_t *p4d, unsigned long addr, unsigned long end,
 				err = ops->pte_hole(addr, next, depth, walk);
 			if (err)
 				break;
-			if (!has_install)
+			if (!has_install) {
+				if (walk->walk_end && next == end) {
+					walk->next_addr = pud_addr_end(addr, walk->walk_end);
+					break;
+				}
 				continue;
+			}
 		}
 
 		if (ops->pud_entry)
@@ -215,8 +250,13 @@ static int walk_pud_range(p4d_t *p4d, unsigned long addr, unsigned long end,
 
 		if (walk->action == ACTION_AGAIN)
 			goto again;
-		if (walk->action == ACTION_CONTINUE)
+		if (walk->action == ACTION_CONTINUE) {
+			if (walk->walk_end && next == end) {
+				walk->next_addr = pud_addr_end(addr, walk->walk_end);
+				break;
+			}
 			continue;
+		}
 
 		if (!has_handler) { /* No handlers for lower page tables. */
 			if (!has_install)
@@ -240,6 +280,8 @@ static int walk_pud_range(p4d_t *p4d, unsigned long addr, unsigned long end,
 
 		if (walk->action == ACTION_AGAIN)
 			goto again;
+		if (walk->next_addr)
+			break;
 	} while (pud++, addr = next, addr != end);
 
 	return err;
@@ -266,8 +308,13 @@ static int walk_p4d_range(pgd_t *pgd, unsigned long addr, unsigned long end,
 				err = ops->pte_hole(addr, next, depth, walk);
 			if (err)
 				break;
-			if (!has_install)
+			if (!has_install) {
+				if (walk->walk_end && next == end) {
+					walk->next_addr = p4d_addr_end(addr, walk->walk_end);
+					break;
+				}
 				continue;
+			}
 		}
 		if (ops->p4d_entry) {
 			err = ops->p4d_entry(p4d, addr, next, walk);
@@ -276,7 +323,7 @@ static int walk_p4d_range(pgd_t *pgd, unsigned long addr, unsigned long end,
 		}
 		if (has_handler || has_install)
 			err = walk_pud_range(p4d, addr, next, walk);
-		if (err)
+		if (err || walk->next_addr)
 			break;
 	} while (p4d++, addr = next, addr != end);
 
@@ -307,8 +354,13 @@ static int walk_pgd_range(unsigned long addr, unsigned long end,
 				err = ops->pte_hole(addr, next, 0, walk);
 			if (err)
 				break;
-			if (!has_install)
+			if (!has_install) {
+				if (walk->walk_end && next == end) {
+					walk->next_addr = pgd_addr_end(addr, walk->walk_end);
+					break;
+				}
 				continue;
+			}
 		}
 		if (ops->pgd_entry) {
 			err = ops->pgd_entry(pgd, addr, next, walk);
@@ -317,7 +369,7 @@ static int walk_pgd_range(unsigned long addr, unsigned long end,
 		}
 		if (has_handler || has_install)
 			err = walk_p4d_range(pgd, addr, next, walk);
-		if (err)
+		if (err || walk->next_addr)
 			break;
 	} while (pgd++, addr = next, addr != end);
 
@@ -432,6 +484,98 @@ static int __walk_page_range(unsigned long start, unsigned long end,
 	return err;
 }
 
+/*
+ * Advance a VMA continuation walk to the next walkable VMA in
+ * [*addrp, limit) while holding mmap_lock.
+ *
+ * When walk->vma is already set (mid-table continuation), post_vma() is
+ * invoked for the old VMA before switching to the next one so upper page
+ * tables stay pinned. Continuation is unwound on hugetlb or pre_vma() so
+ * the caller can handle the new VMA from the top level.
+ *
+ * Return:
+ *  1  - walk->vma set to next walkable VMA; *addrp and *endp updated
+ *  0  - stopped within [*addrp, limit); *addrp == limit if none remain
+ * <0  - walk_page_test() error
+ */
+int mm_walk_next_vma(struct mm_walk *walk, struct vma_iterator *vmi,
+		     unsigned long *addrp, unsigned long *endp,
+		     unsigned long limit)
+{
+	const struct mm_walk_ops *ops = walk->ops;
+	struct vm_area_struct *old_vma = walk->vma;
+	unsigned long addr = *addrp;
+	unsigned int skipped = 0;
+	int err = 0;
+
+	for (;;) {
+		struct vm_area_struct *vma;
+		unsigned long start, vma_end, next;
+
+		if (addr >= limit) {
+			addr = limit;
+			break;
+		}
+
+		vma = vma_find(vmi, limit);
+		if (!vma) {
+			addr = limit;
+			break;
+		}
+
+		start = max(addr, vma->vm_start);
+		vma_end = vma->vm_end;
+		next = min(limit, vma_end);
+
+		walk->vma = vma;
+		err = walk_page_test(start, next, walk);
+		if (err > 0) {
+			addr = vma_end;
+			err = 0;
+			if (addr >= limit) {
+				addr = limit;
+				break;
+			}
+			if (++skipped >= BITS_PER_LONG)
+				break;
+			continue;
+		}
+		if (err < 0)
+			break;
+
+		if (old_vma) {
+			if (vma_is_hugetlb(vma) || ops->pre_vma) {
+				addr = start;
+				break;
+			}
+			walk->vma = old_vma;
+			if (ops->post_vma)
+				ops->post_vma(walk);
+			walk->vma = vma;
+		}
+
+		*addrp = start;
+		*endp = next;
+		return 1;
+	}
+	walk->vma = old_vma;
+	*addrp = addr;
+	return err;
+}
+
+static int walk_next_vma(struct mm_walk *walk, unsigned long *addrp,
+			 unsigned long *endp, unsigned long limit)
+{
+	VMA_ITERATOR(vmi, walk->mm, *addrp);
+
+	if (*addrp >= limit) {
+		*addrp = limit;
+		return 0;
+	}
+
+	return mm_walk_next_vma(walk, &vmi, addrp, endp, limit);
+}
+
 static inline void process_mm_walk_lock(struct mm_struct *mm,
 					enum page_walk_lock walk_lock)
 {
@@ -478,6 +622,7 @@ int walk_page_range_mm_unsafe(struct mm_struct *mm, unsigned long start,
 		.ops		= ops,
 		.mm		= mm,
 		.private	= private,
+		.walk_end	= ops->vma_continue ? end : 0,
 	};
 
 	if (start >= end)
@@ -518,7 +663,13 @@ int walk_page_range_mm_unsafe(struct mm_struct *mm, unsigned long start,
 			}
 			if (err < 0)
 				break;
+			walk.next_addr = 0;
 			err = __walk_page_range(start, next, &walk);
+			if (walk.walk_end && !err) {
+				next = walk.next_addr ?: walk.vma->vm_end;
+				walk.next_addr = 0;
+				vma = find_vma(mm, next);
+			}
 		}
 		if (err)
 			break;
