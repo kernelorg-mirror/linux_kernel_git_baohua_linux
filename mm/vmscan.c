@@ -4117,6 +4117,13 @@ static bool should_abort_walk(struct mm_struct *mm, struct lru_gen_mm_walk *walk
 	return walk->seq != max_seq || mm_flags_test(MMF_UNSTABLE, mm);
 }
 
+static bool should_abort_walk_pinned(struct mm_struct *mm,
+				     struct lru_gen_mm_walk *walk)
+{
+	return should_abort_walk(mm, walk) ||
+	       atomic_read(&mm->mm_users) == 1;
+}
+
 static int lru_gen_pte_hole(unsigned long addr, unsigned long next,
 			    int depth, struct mm_walk *args)
 {
@@ -4134,7 +4141,7 @@ static int lru_gen_pud_entry(pud_t *pud, unsigned long addr,
 	struct lru_gen_mm_walk *walk = args->private;
 	pud_t val = pudp_get(pud);
 
-	if (should_abort_walk(args->mm, walk))
+	if (should_abort_walk_pinned(args->mm, walk))
 		return 1;
 
 	if (need_resched() || walk->batched >= MAX_LRU_BATCH) {
@@ -4156,11 +4163,15 @@ static int lru_gen_pmd_entry(pmd_t *pmd, unsigned long addr,
 	unsigned long pmd_end = pmd_addr_end(addr, args->walk_end);
 	pmd_t val = pmdp_get_lockless(pmd);
 	struct vma_iterator vmi;
+	struct vma_rcu_iter rvmi;
 	int total = 0, young = 0;
 	int err = 0;
 	spinlock_t *ptl;
 	pte_t *pte;
 	pmd_t pmdval;
+
+	if (should_abort_walk_pinned(args->mm, walk))
+		return 1;
 
 	args->action = ACTION_CONTINUE;
 
@@ -4192,7 +4203,7 @@ static int lru_gen_pmd_entry(pmd_t *pmd, unsigned long addr,
 
 	/*
 	 * Flush pending PMD updates before taking the PTE lock, because
-	 * mm_walk_next_vma() below may invoke post_vma while PTL is held.
+	 * mm_walk_next_vma_rcu() below may invoke post_vma while PTL is held.
 	 */
 	if (next < pmd_end)
 		flush_pmd_batch(args);
@@ -4213,7 +4224,7 @@ static int lru_gen_pmd_entry(pmd_t *pmd, unsigned long addr,
 
 	lazy_mmu_mode_enable();
 	if (next < pmd_end)
-		vma_iter_init(&vmi, args->mm, next);
+		vma_rcu_iter_init(&rvmi, args->mm, &vmi, next);
 	for (;;) {
 		unsigned long end;
 
@@ -4223,7 +4234,7 @@ static int lru_gen_pmd_entry(pmd_t *pmd, unsigned long addr,
 		if (next >= pmd_end)
 			break;
 
-		err = mm_walk_next_vma(args, &vmi, &next, &end, pmd_end);
+		err = mm_walk_next_vma_rcu(args, &rvmi, &next, &end, pmd_end);
 		if (err <= 0) {
 			if (!err && next < pmd_end)
 				args->next_addr = next;
@@ -4244,7 +4255,7 @@ static int lru_gen_pmd_entry(pmd_t *pmd, unsigned long addr,
 
 	/*
 	 * Carry the PMD over to the next generation's Bloom filter if we
-	 * stopped mid-PMD on a VMA boundary or found enough young PTEs.
+	 * stopped mid-PMD on VMA contention or found enough young PTEs.
 	 */
 	if (args->next_addr || suitable_to_scan(total, young)) {
 keep_bloom:
@@ -4263,8 +4274,7 @@ static void walk_mm(struct mm_struct *mm, struct lru_gen_mm_walk *walk)
 		.pmd_entry = lru_gen_pmd_entry,
 		.pte_hole = lru_gen_pte_hole,
 		.post_vma = flush_pmd_batch,
-		.walk_lock = PGWALK_RDLOCK,
-		.vma_continue = true,
+		.walk_lock = PGWALK_VMA_RDLOCK_TRY,
 	};
 	int err;
 
@@ -4274,14 +4284,7 @@ static void walk_mm(struct mm_struct *mm, struct lru_gen_mm_walk *walk)
 		if (should_abort_walk(mm, walk))
 			break;
 
-		err = -EBUSY;
-
-		/* the caller might be holding the lock for write */
-		if (mmap_read_trylock(mm)) {
-			err = walk_page_range(mm, walk->next_addr, ULONG_MAX, &mm_walk_ops, walk);
-
-			mmap_read_unlock(mm);
-		}
+		err = walk_page_range(mm, walk->next_addr, ULONG_MAX, &mm_walk_ops, walk);
 
 		if (walk->batched)
 			reset_batch_size(walk);
