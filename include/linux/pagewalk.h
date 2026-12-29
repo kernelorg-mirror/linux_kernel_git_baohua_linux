@@ -16,7 +16,10 @@ enum page_walk_lock {
 	PGWALK_WRLOCK_VERIFY = 2,
 	/* vma is expected to be already read-locked during the walk */
 	PGWALK_VMA_RDLOCK_VERIFY = 3,
-	/* vmas are trylocked for read under RCU without holding mmap_lock */
+	/*
+	 * Trylock VMAs under RCU. The caller keeps mm_count elevated
+	 * and the walker pins mm_users for each round.
+	 */
 	PGWALK_VMA_RDLOCK_TRY = 4,
 };
 

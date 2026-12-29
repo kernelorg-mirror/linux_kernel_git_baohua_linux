@@ -2,6 +2,7 @@
 #include <linux/pagewalk.h>
 #include <linux/highmem.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/hugetlb.h>
 #include <linux/mmu_context.h>
 #include <linux/swap.h>
@@ -693,10 +694,16 @@ static int walk_page_range_trylock(struct mm_walk *walk, unsigned long start,
 
 	walk->walk_end = end;
 	while (start < end) {
-		unsigned long prev = start, next;
+		unsigned long prev = start, next, limit;
 
+		/* The caller may hold only an mm_count reference. */
+		if (!mmget_not_zero(walk->mm))
+			break;
+
+		walk->next_addr = 0;
 		err = walk_next_vma(walk, &start, &next, end);
 		if (err <= 0) {
+			mmput_async(walk->mm);
 			if (err || start >= end)
 				break;
 			if (start != prev)
@@ -708,11 +715,16 @@ static int walk_page_range_trylock(struct mm_walk *walk, unsigned long start,
 		}
 		retries = 0;
 
-		walk->next_addr = 0;
-		err = __walk_page_range(start, next, walk);
-		start = walk->next_addr ?: walk->vma->vm_end;
+		/*
+		 * Scan at most one PUD per pin. Leave walk_end intact so
+		 * empty upper entries can still advance past the whole hole.
+		 */
+		limit = pud_addr_end(start, end);
+		err = __walk_page_range(start, min(next, limit), walk);
+		start = walk->next_addr ?: min(walk->vma->vm_end, limit);
 		vma_end_read(walk->vma);
 		walk->vma = NULL;
+		mmput_async(walk->mm);
 		if (err)
 			break;
 		cond_resched();
