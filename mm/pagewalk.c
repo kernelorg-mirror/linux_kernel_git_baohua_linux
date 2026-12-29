@@ -576,6 +576,85 @@ static int walk_next_vma(struct mm_walk *walk, unsigned long *addrp,
 	return mm_walk_next_vma(walk, &vmi, addrp, endp, limit);
 }
 
+/*
+ * Advance an RCU VMA walk to the next walkable VMA in [*addrp, limit) using
+ * an active RCU VMA iterator. Never sleeps.
+ */
+int mm_walk_next_vma_rcu(struct mm_walk *walk, struct vma_rcu_iter *rvmi,
+			 unsigned long *addrp, unsigned long *endp,
+			 unsigned long limit)
+{
+	const struct mm_walk_ops *ops = walk->ops;
+	struct vm_area_struct *old_vma = walk->vma;
+	unsigned long addr = *addrp;
+	unsigned int skipped = 0;
+	int err = 0;
+
+	for (;;) {
+		struct vm_area_struct *vma;
+		unsigned long start, vma_end, next;
+
+		err = trylock_next_vma(rvmi, addr, limit, &vma);
+		if (err) {
+			if (!old_vma && err != -EAGAIN) {
+				addr = vma_rcu_iter_last_end(rvmi) ?: limit;
+				err = 0;
+				goto skip;
+			}
+			err = 0;
+			break;
+		}
+		if (!vma) {
+			addr = limit;
+			break;
+		}
+
+		start = max(addr, vma->vm_start);
+		vma_end = vma->vm_end;
+		next = min(limit, vma_end);
+
+		walk->vma = vma;
+		err = walk_page_test(start, next, walk);
+		if (err > 0) {
+			vma_end_read(vma);
+			addr = vma_end;
+			err = 0;
+skip:
+			if (addr >= limit) {
+				addr = limit;
+				break;
+			}
+			if (++skipped >= BITS_PER_LONG)
+				break;
+			continue;
+		}
+		if (err < 0) {
+			vma_end_read(vma);
+			break;
+		}
+
+		if (old_vma) {
+			if (vma_is_hugetlb(vma) || ops->pre_vma) {
+				vma_end_read(vma);
+				addr = start;
+				break;
+			}
+			walk->vma = old_vma;
+			if (ops->post_vma)
+				ops->post_vma(walk);
+			vma_end_read(old_vma);
+			walk->vma = vma;
+		}
+
+		*addrp = start;
+		*endp = next;
+		return 1;
+	}
+	walk->vma = old_vma;
+	*addrp = addr;
+	return err;
+}
+
 static inline void process_mm_walk_lock(struct mm_struct *mm,
 					enum page_walk_lock walk_lock)
 {

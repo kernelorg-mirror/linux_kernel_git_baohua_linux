@@ -1476,6 +1476,9 @@ int walk_page_range_debug(struct mm_struct *mm, unsigned long start,
 int mm_walk_next_vma(struct mm_walk *walk, struct vma_iterator *vmi,
 		     unsigned long *addrp, unsigned long *endp,
 		     unsigned long limit);
+int mm_walk_next_vma_rcu(struct mm_walk *walk, struct vma_rcu_iter *rvmi,
+			 unsigned long *addrp, unsigned long *endp,
+			 unsigned long limit);
 
 void dup_mm_exe_file(struct mm_struct *mm, struct mm_struct *oldmm);
 int dup_mmap(struct mm_struct *mm, struct mm_struct *oldmm);
