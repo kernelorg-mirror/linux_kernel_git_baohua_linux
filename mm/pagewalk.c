@@ -563,8 +563,8 @@ int mm_walk_next_vma(struct mm_walk *walk, struct vma_iterator *vmi,
 	return err;
 }
 
-static int walk_next_vma(struct mm_walk *walk, unsigned long *addrp,
-			 unsigned long *endp, unsigned long limit)
+static int walk_next_vma_locked(struct mm_walk *walk, unsigned long *addrp,
+				unsigned long *endp, unsigned long limit)
 {
 	VMA_ITERATOR(vmi, walk->mm, *addrp);
 
@@ -655,12 +655,78 @@ skip:
 	return err;
 }
 
+static int walk_next_vma_trylock(struct mm_walk *walk, unsigned long *addrp,
+				 unsigned long *endp, unsigned long limit)
+{
+	struct vma_iterator vmi;
+	struct vma_rcu_iter rvmi;
+	int ret;
+
+	if (*addrp >= limit) {
+		*addrp = limit;
+		return 0;
+	}
+
+	rcu_read_lock();
+	vma_rcu_iter_init(&rvmi, walk->mm, &vmi, *addrp);
+	ret = mm_walk_next_vma_rcu(walk, &rvmi, addrp, endp, limit);
+	rcu_read_unlock();
+	return ret;
+}
+
+static int walk_next_vma(struct mm_walk *walk, unsigned long *addrp,
+			 unsigned long *endp, unsigned long limit)
+{
+	if (walk->ops->walk_lock == PGWALK_VMA_RDLOCK_TRY)
+		return walk_next_vma_trylock(walk, addrp, endp, limit);
+	return walk_next_vma_locked(walk, addrp, endp, limit);
+}
+
+static int walk_page_range_trylock(struct mm_walk *walk, unsigned long start,
+				   unsigned long end)
+{
+	int retries = 0;
+	int err = 0;
+
+	if (walk->ops->install_pte)
+		return -EINVAL;
+
+	walk->walk_end = end;
+	while (start < end) {
+		unsigned long prev = start, next;
+
+		err = walk_next_vma(walk, &start, &next, end);
+		if (err <= 0) {
+			if (err || start >= end)
+				break;
+			if (start != prev)
+				retries = 0;
+			else if (++retries >= BITS_PER_LONG)
+				break;
+			cond_resched();
+			continue;
+		}
+		retries = 0;
+
+		walk->next_addr = 0;
+		err = __walk_page_range(start, next, walk);
+		start = walk->next_addr ?: walk->vma->vm_end;
+		vma_end_read(walk->vma);
+		walk->vma = NULL;
+		if (err)
+			break;
+		cond_resched();
+	}
+	return err;
+}
+
 static inline void process_mm_walk_lock(struct mm_struct *mm,
 					enum page_walk_lock walk_lock)
 {
 	if (walk_lock == PGWALK_RDLOCK)
 		mmap_assert_locked(mm);
-	else if (walk_lock != PGWALK_VMA_RDLOCK_VERIFY)
+	else if (walk_lock != PGWALK_VMA_RDLOCK_VERIFY &&
+		 walk_lock != PGWALK_VMA_RDLOCK_TRY)
 		mmap_assert_write_locked(mm);
 }
 
@@ -679,6 +745,9 @@ static inline void process_vma_walk_lock(struct vm_area_struct *vma,
 		break;
 	case PGWALK_RDLOCK:
 		/* PGWALK_RDLOCK is handled by process_mm_walk_lock */
+		break;
+	case PGWALK_VMA_RDLOCK_TRY:
+		VM_WARN_ON_ONCE(1);
 		break;
 	}
 }
@@ -704,11 +773,11 @@ int walk_page_range_mm_unsafe(struct mm_struct *mm, unsigned long start,
 		.walk_end	= ops->vma_continue ? end : 0,
 	};
 
-	if (start >= end)
+	if (start >= end || !walk.mm)
 		return -EINVAL;
 
-	if (!walk.mm)
-		return -EINVAL;
+	if (ops->walk_lock == PGWALK_VMA_RDLOCK_TRY)
+		return walk_page_range_trylock(&walk, start, end);
 
 	process_mm_walk_lock(walk.mm, ops->walk_lock);
 
@@ -955,7 +1024,7 @@ int walk_page_range_vma_unsafe(struct vm_area_struct *vma, unsigned long start,
 		.private	= private,
 	};
 
-	if (start >= end || !walk.mm)
+	if (start >= end || !walk.mm || ops->walk_lock == PGWALK_VMA_RDLOCK_TRY)
 		return -EINVAL;
 	if (start < vma->vm_start || end > vma->vm_end)
 		return -EINVAL;

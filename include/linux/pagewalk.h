@@ -16,6 +16,8 @@ enum page_walk_lock {
 	PGWALK_WRLOCK_VERIFY = 2,
 	/* vma is expected to be already read-locked during the walk */
 	PGWALK_VMA_RDLOCK_VERIFY = 3,
+	/* vmas are trylocked for read under RCU without holding mmap_lock */
+	PGWALK_VMA_RDLOCK_TRY = 4,
 };
 
 /**
@@ -70,7 +72,8 @@ enum page_walk_lock {
  *                      to the top level for every VMA. This avoids
  *                      re-descending the page table hierarchy for workloads
  *                      with many small VMAs. Only supported with
- *                      PGWALK_RDLOCK.
+ *                      PGWALK_RDLOCK; PGWALK_VMA_RDLOCK_TRY always
+ *                      continues across VMAs.
  *
  * p?d_entry callbacks are called even if those levels are folded on a
  * particular architecture/configuration.
